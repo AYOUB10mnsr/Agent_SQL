@@ -5,44 +5,137 @@ from pathlib import Path
 
 import sqlglot
 from sqlglot import exp
-from sqlglot.errors import ParseError
+from sqlglot.errors import ParseError, TokenError
 
 
 ROOT = Path(__file__).resolve().parent
 DB_PATH = ROOT / "data" / "Chinook_Sqlite.sqlite"
 SCHEMA_PATH = ROOT / "knowledge" / "schema.json"
 
-# Liste limitée aux fonctions utiles pour notre prototype.
 ALLOWED_FUNCTIONS = {
-    "sum", "count", "avg", "min", "max",
-    "round", "abs",
-    "coalesce", "ifnull", "nullif",
-    "lower", "upper", "length",
-    "substr", "substring", "trim", "ltrim", "rtrim",
-    "replace", "instr", "like",
-    "date", "datetime", "strftime",
+    "sum", "count", "avg", "min", "max", "round", "abs",
+    "coalesce", "ifnull", "nullif", "lower", "upper", "length",
+    "substr", "substring", "trim", "ltrim", "rtrim", "replace",
+    "instr", "like", "date", "datetime", "strftime",
     "julianday", "unixepoch",
 }
 
 BLOCKED_NODE_TYPES = {
-    "insert", "update", "delete", "merge",
-    "create", "drop", "alter", "into",
-    "command", "pragma", "attach", "detach",
-    "transaction", "commit", "rollback",
-    "copy", "grant", "revoke", "execute",
+    "insert", "update", "delete", "merge", "create", "drop",
+    "alter", "into", "command", "pragma", "attach", "detach",
+    "transaction", "commit", "rollback", "copy", "grant",
+    "revoke", "execute",
 }
 
 
 class SQLValidationError(ValueError):
-    pass
+    def __init__(
+        self,
+        message,
+        *,
+        code="VALIDATION_POLICY",
+        repairable=False,
+    ):
+        super().__init__(message)
+        self.code = code
+        self.repairable = repairable
+
+
+def can_repair_parse(sql):
+    """
+    Détermine prudemment si une erreur d'analyse peut être
+    proposée à une future étape de correction.
+
+    Cela n'autorise jamais l'exécution de la requête.
+    """
+    blocked_tokens = {
+        "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "DROP",
+        "ALTER", "INTO", "COMMAND", "PRAGMA", "ATTACH", "DETACH",
+        "BEGIN", "COMMIT", "ROLLBACK", "COPY", "GRANT", "REVOKE",
+        "EXECUTE",
+    }
+
+    try:
+        tokens = sqlglot.tokenize(sql, read="sqlite")
+    except (TokenError, RecursionError):
+        return False
+
+    if not tokens:
+        return False
+
+    if tokens[0].token_type.name not in {"SELECT", "WITH"}:
+        return False
+
+    if any(
+        token.token_type.name in blocked_tokens
+        for token in tokens
+    ):
+        return False
+
+    # Un éventuel point-virgule doit être le dernier jeton.
+    return all(
+        token.token_type.name != "SEMICOLON"
+        for token in tokens[:-1]
+    )
+
+
+def classify_sqlite_error(error):
+    """
+    Retourne :
+        (code_erreur, correction_sql_envisageable)
+
+    Les refus d'accès, blocages et interruptions ne sont
+    pas envoyés à une correction SQL.
+    """
+    primary_code = (
+        getattr(error, "sqlite_errorcode", 0) or 0
+    ) & 255
+
+    message = str(error).casefold()
+
+    if (
+        primary_code in {
+            sqlite3.SQLITE_AUTH,
+            sqlite3.SQLITE_PERM,
+            sqlite3.SQLITE_READONLY,
+        }
+        or "not authorized" in message
+        or "prohibited" in message
+    ):
+        return "ACCESS_DENIED", False
+
+    if primary_code in {
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+    }:
+        return "DATABASE_BUSY", False
+
+    if primary_code == sqlite3.SQLITE_INTERRUPT:
+        return "SQL_INTERRUPTED", False
+
+    if primary_code == sqlite3.SQLITE_ERROR:
+        if message.startswith("no such column:"):
+            return "UNKNOWN_COLUMN", True
+
+        if message.startswith("no such table:"):
+            return "UNKNOWN_TABLE", True
+
+        if message.startswith("ambiguous column name:"):
+            return "AMBIGUOUS_COLUMN", True
+
+        if (
+            "syntax error" in message
+            or "incomplete input" in message
+        ):
+            return "SQL_SYNTAX", True
+
+    return "SQLITE_ERROR", False
 
 
 def open_controlled_connection():
     """
-    Ouvrir la base en lecture seule et limiter les opérations autorisées.
-
-    Cette politique autorise les tables du schéma de démonstration.
-    Elle ne définit pas encore des droits différents par employé.
+    Ouvre SQLite en lecture seule avec un contrôle
+    des tables, colonnes et fonctions autorisées.
     """
     if not DB_PATH.is_file():
         raise FileNotFoundError(DB_PATH)
@@ -81,21 +174,24 @@ def open_controlled_connection():
                 if table not in allowed_columns:
                     return sqlite3.SQLITE_DENY
 
-                # SQLite peut signaler une colonne vide pour COUNT(*).
-                if column and column not in allowed_columns[table]:
+                if (
+                    column
+                    and column not in allowed_columns[table]
+                ):
                     return sqlite3.SQLITE_DENY
 
                 return sqlite3.SQLITE_OK
 
             if action == sqlite3.SQLITE_FUNCTION:
-                function_name = (arg2 or arg1 or "").casefold()
+                function_name = (
+                    arg2 or arg1 or ""
+                ).casefold()
 
                 if function_name in ALLOWED_FUNCTIONS:
                     return sqlite3.SQLITE_OK
 
                 return sqlite3.SQLITE_DENY
 
-            # Tout ce qui n'est pas explicitement permis est refusé.
             return sqlite3.SQLITE_DENY
 
         connection.set_authorizer(authorizer)
@@ -107,40 +203,75 @@ def open_controlled_connection():
 
 
 def validate_sql(sql, parameters=None):
+    """
+    Vérifie la structure, les paramètres et la préparation
+    SQLite sans exécuter le calcul demandé.
+    """
     if not isinstance(sql, str) or not sql.strip():
         raise SQLValidationError("Requête vide.")
 
     if len(sql) > 10_000:
-        raise SQLValidationError("Requête trop longue pour ce prototype.")
+        raise SQLValidationError(
+            "Requête trop longue pour ce prototype."
+        )
 
     if parameters is None:
         parameters = {}
 
     if not isinstance(parameters, dict):
-        raise SQLValidationError("Les paramètres doivent être un dictionnaire.")
+        raise SQLValidationError(
+            "Les paramètres doivent être un dictionnaire."
+        )
 
-    if any(not isinstance(name, str) for name in parameters):
-        raise SQLValidationError("Les noms de paramètres doivent être des chaînes.")
+    if any(
+        not isinstance(name, str)
+        for name in parameters
+    ):
+        raise SQLValidationError(
+            "Les noms de paramètres doivent être des chaînes."
+        )
 
     try:
         statements = sqlglot.parse(sql, read="sqlite")
-    except (ParseError, RecursionError) as error:
-        raise SQLValidationError("Structure SQL non reconnue.") from error
+
+    except ParseError as error:
+        raise SQLValidationError(
+            "Structure SQL non reconnue.",
+            code="SQL_SYNTAX",
+            repairable=can_repair_parse(sql),
+        ) from error
+
+    except TokenError as error:
+        raise SQLValidationError(
+            "Le texte SQL ne peut pas être analysé.",
+            code="SQL_TOKENIZATION",
+        ) from error
+
+    except RecursionError as error:
+        raise SQLValidationError(
+            "Requête trop complexe pour l'analyse.",
+            code="SQL_COMPLEXITY",
+        ) from error
 
     if len(statements) != 1 or statements[0] is None:
-        raise SQLValidationError("Une seule instruction SQL est autorisée.")
+        raise SQLValidationError(
+            "Une seule instruction SQL est autorisée."
+        )
 
     tree = statements[0]
 
-    # Première version : SELECT, avec ou sans WITH.
-    # Les requêtes UNION à la racine ne sont pas encore prises en charge.
     if not isinstance(tree, exp.Select):
-        raise SQLValidationError("Seule une requête SELECT est autorisée.")
+        raise SQLValidationError(
+            "Seule une requête SELECT est autorisée."
+        )
 
     nodes = list(tree.walk())
 
     if len(nodes) > 1_500:
-        raise SQLValidationError("Requête trop complexe pour ce prototype.")
+        raise SQLValidationError(
+            "Requête trop complexe pour ce prototype.",
+            code="SQL_COMPLEXITY",
+        )
 
     for node in nodes:
         if node.key in BLOCKED_NODE_TYPES:
@@ -148,23 +279,33 @@ def validate_sql(sql, parameters=None):
                 f"Construction SQL interdite : {node.key}."
             )
 
-        if isinstance(node, exp.With) and node.args.get("recursive"):
-            raise SQLValidationError("Les CTE récursives sont interdites.")
+        if (
+            isinstance(node, exp.With)
+            and node.args.get("recursive")
+        ):
+            raise SQLValidationError(
+                "Les CTE récursives sont interdites."
+            )
 
         if isinstance(node, exp.Table):
-            if node.catalog or (
-                node.db and node.db.casefold() != "main"
+            if (
+                node.catalog
+                or (
+                    node.db
+                    and node.db.casefold() != "main"
+                )
             ):
                 raise SQLValidationError(
-                    "Accès à une autre base ou à un autre schéma interdit."
+                    "Accès à une autre base interdit."
                 )
 
-        # Autoriser COUNT(*), mais pas SELECT *.
-        if isinstance(node, exp.Star):
-            if not isinstance(node.parent, exp.Count):
-                raise SQLValidationError(
-                    "SELECT * est interdit : indique les colonnes utiles."
-                )
+        if (
+            isinstance(node, exp.Star)
+            and not isinstance(node.parent, exp.Count)
+        ):
+            raise SQLValidationError(
+                "SELECT * est interdit : précise les colonnes."
+            )
 
     expected_parameters = set()
 
@@ -178,25 +319,33 @@ def validate_sql(sql, parameters=None):
 
         expected_parameters.add(name)
 
-    # Refuser les autres formes de variables reconnues par SQLGlot.
-    if any(isinstance(node, exp.Parameter) for node in nodes):
+    if any(
+        isinstance(node, exp.Parameter)
+        for node in nodes
+    ):
         raise SQLValidationError(
-            "Seuls les paramètres nommés avec ':' sont pris en charge."
+            "Seuls les paramètres nommés avec ':' "
+            "sont pris en charge."
         )
 
     provided_parameters = set(parameters)
 
     if expected_parameters != provided_parameters:
-        missing = sorted(expected_parameters - provided_parameters)
-        extra = sorted(provided_parameters - expected_parameters)
+        missing = sorted(
+            expected_parameters - provided_parameters
+        )
+        extra = sorted(
+            provided_parameters - expected_parameters
+        )
 
         raise SQLValidationError(
             f"Paramètres manquants : {missing}. "
-            f"Paramètres supplémentaires : {extra}."
+            f"Paramètres supplémentaires : {extra}.",
+            code="PARAMETERS_MISMATCH",
+            repairable=True,
         )
 
     warnings = []
-
     limit = tree.args.get("limit")
 
     if limit is None:
@@ -213,28 +362,36 @@ def validate_sql(sql, parameters=None):
             or not str(value.this).isdigit()
         ):
             raise SQLValidationError(
-                "Pour cette version, LIMIT doit être un entier littéral."
+                "LIMIT doit être un entier littéral."
             )
 
         if not 1 <= int(value.this) <= 100:
-            raise SQLValidationError("LIMIT doit être compris entre 1 et 100.")
+            raise SQLValidationError(
+                "LIMIT doit être compris entre 1 et 100."
+            )
 
-    connection = open_controlled_connection()
+    connection = None
 
     try:
-        # Préparer et lire le plan, pas les résultats de la requête.
+        connection = open_controlled_connection()
+
         connection.execute(
             "EXPLAIN QUERY PLAN " + sql,
             parameters,
         ).fetchall()
 
     except sqlite3.Error as error:
+        code, repairable = classify_sqlite_error(error)
+
         raise SQLValidationError(
-            f"Préparation SQLite refusée : {error}"
+            f"Préparation SQLite refusée : {error}",
+            code=code,
+            repairable=repairable,
         ) from error
 
     finally:
-        connection.close()
+        if connection is not None:
+            connection.close()
 
     return {
         "sql": sql,
@@ -244,8 +401,6 @@ def validate_sql(sql, parameters=None):
 
 
 def self_test():
-    # Ces tests utilisent la base locale en lecture seule.
-    # Aucun appel Gemini et aucune modification de la base.
     cases = [
         (
             "Comptage autorisé",
@@ -255,25 +410,22 @@ def self_test():
         ),
         (
             "Dates paramétrées autorisées",
-            """
-            SELECT SUM(Total)
-            FROM Invoice
-            WHERE InvoiceDate >= :start
-              AND InvoiceDate < :end
-            """,
-            {"start": "2010-01-01", "end": "2011-01-01"},
+            "SELECT SUM(Total) FROM Invoice "
+            "WHERE InvoiceDate >= :start "
+            "AND InvoiceDate < :end",
+            {
+                "start": "2010-01-01",
+                "end": "2011-01-01",
+            },
             True,
         ),
         (
             "CTE de lecture autorisée",
-            """
-            WITH totals AS (
-                SELECT CustomerId, SUM(Total) AS amount
-                FROM Invoice
-                GROUP BY CustomerId
-            )
-            SELECT CustomerId, amount FROM totals LIMIT 5
-            """,
+            "WITH totals AS ("
+            "SELECT CustomerId, SUM(Total) AS amount "
+            "FROM Invoice GROUP BY CustomerId"
+            ") "
+            "SELECT CustomerId, amount FROM totals LIMIT 5",
             {},
             True,
         ),
@@ -285,7 +437,8 @@ def self_test():
         ),
         (
             "Deux instructions bloquées",
-            "SELECT COUNT(*) FROM Invoice; DELETE FROM Invoice",
+            "SELECT COUNT(*) FROM Invoice; "
+            "DELETE FROM Invoice",
             {},
             False,
         ),
@@ -297,7 +450,8 @@ def self_test():
         ),
         (
             "Paramètre manquant bloqué",
-            "SELECT Total FROM Invoice WHERE CustomerId = :id LIMIT 5",
+            "SELECT Total FROM Invoice "
+            "WHERE CustomerId = :id LIMIT 5",
             {},
             False,
         ),
@@ -333,6 +487,7 @@ def self_test():
         try:
             validate_sql(sql, parameters)
             accepted = True
+
         except SQLValidationError:
             accepted = False
 
@@ -342,17 +497,20 @@ def self_test():
             failures += 1
             print(f"ÉCHEC : {name}")
 
-    print(f"\nBilan : {len(cases) - failures}/{len(cases)} tests réussis.")
+    print(
+        f"\nBilan : {len(cases) - failures}/"
+        f"{len(cases)} tests réussis."
+    )
 
     if failures:
         raise SystemExit(1)
 
 
 def main():
-    # Importer ici permet de tester le validateur sans appel au modèle.
     from generate_sql import generate_sql
 
     question = input("Ta question : ").strip()
+
     if not question:
         return
 
@@ -374,20 +532,36 @@ def main():
         result = validate_sql(proposal.sql, parameters)
 
     except SQLValidationError as error:
-        print(f"\nVALIDATION REFUSÉE : {error}")
+        print(
+            f"\nVALIDATION REFUSÉE [{error.code}] : {error}"
+        )
+        print(
+            f"Correction SQL envisageable : {error.repairable}"
+        )
         return
 
-    print("\nCONTRÔLES TECHNIQUES RÉUSSIS — SQL NON EXÉCUTÉ")
+    print(
+        "\nCONTRÔLES TECHNIQUES RÉUSSIS — SQL NON EXÉCUTÉ"
+    )
+
     print("\nSQL :")
     print(result["sql"])
 
     print("\nParamètres :")
-    print(json.dumps(result["parameters"], ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            result["parameters"],
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
 
     for warning in result["warnings"]:
         print(f"\nAttention : {warning}")
 
-    print("\nLa justesse métier du calcul reste à vérifier.")
+    print(
+        "\nLa justesse métier du calcul reste à vérifier."
+    )
 
 
 if __name__ == "__main__":
