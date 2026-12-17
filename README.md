@@ -1,498 +1,473 @@
 # Agent SQL — Assistant conversationnel pour Chinook
 
-Application permettant d’interroger une base de données en français, sans connaître SQL ni les noms des tables.
+## 1. Problématique
 
-Gemini interprète les questions et génère des propositions SQL. Python vérifie les requêtes, contrôle les périodes prises en charge et pilote leur exécution en lecture seule dans SQLite.
+Les employés peuvent avoir besoin de consulter des données commerciales sans connaître SQL, les noms des tables ou les relations entre elles.
 
-Les résultats sont accessibles dans une interface Streamlit ou depuis le terminal.
+Une question comme :
 
-> Prototype fonctionnel en développement. Les contrôles techniques ne garantissent pas, à eux seuls, la justesse métier des réponses.
+> « Quels sont les cinq clients ayant le montant total facturé le plus élevé en 2011 ? »
 
-## Objectif
+nécessite normalement de comprendre le modèle de données, sélectionner les bonnes tables, construire une requête et interpréter les résultats.
 
-Permettre à un utilisateur de poser des questions comme :
+Les demandes peuvent également être ambiguës :
 
+> « Quelles sont les ventes en avril ? »
+
+Dans cet exemple, l’année et l’indicateur attendu ne sont pas précisés.
+
+Le projet Agent SQL propose une interface conversationnelle en français pour interroger la base Chinook, avec des contrôles techniques avant l’exécution et une présentation des résultats sous forme de tableaux ou de graphiques.
+
+## 2. Objectifs
+
+Le projet vise à :
+
+- Permettre l’interrogation d’une base de données en langage naturel.
+- Générer des requêtes SQL à partir de questions en français.
+- Demander une précision lorsque les informations sont insuffisantes.
+- Conserver le contexte pour comprendre les questions de suivi.
+- Contrôler les requêtes avant leur exécution.
+- Corriger certaines erreurs SQL avec une tentative automatique limitée.
+- Présenter les résultats avec une visualisation adaptée.
+- Rendre le calcul vérifiable en affichant le SQL et ses paramètres.
+
+Le projet est un prototype de démonstration. Les contrôles techniques ne constituent pas une garantie de justesse de l’interprétation métier.
+
+## 3. Fonctionnalités
+
+### 3.1. Questions en langage naturel
+
+L’utilisateur peut poser des questions comme :
+
+- « Combien de factures contient la base sur toute la période ? »
 - « Quel est le montant total facturé en avril 2010 ? »
-- « Quels sont les cinq clients ayant le montant total facturé le plus élevé en 2010 ? »
-- « Quel est le montant vendu par genre musical en 2011 ? »
-- « Et en 2011 ? »
-- « Et les dix premiers ? »
+- « Quel est le montant total facturé par pays en 2011 ? »
+- « Quels sont les cinq premiers clients par montant facturé en 2010 ? »
+- « Quel est le montant total facturé par mois en 2011 ? »
 
-L’assistant peut demander des précisions et utiliser les échanges précédents pour comprendre les questions de suivi.
+Gemini produit une proposition structurée contenant notamment :
 
-## Fonctionnalités actuelles
+- Le statut de la demande.
+- Le SQL proposé.
+- Les paramètres.
+- Une explication du calcul.
+- Les hypothèses retenues.
+- Une question de clarification si nécessaire.
 
-### Conversation
+Pydantic vérifie le format de cette proposition.
 
-- Questions en français.
-- Clarification des demandes ambiguës.
-- Conservation du contexte pendant la session.
-- Modification progressive des critères : année, mois, pays ou taille d’un classement.
-- Conservation de la question en attente après un échec.
-- Reprise manuelle ou abandon de cette question.
+### 3.2. Conversation et clarification
 
-### Génération et calcul
+L’assistant peut :
 
-- Génération SQL par Gemini à partir du schéma et des définitions métier.
-- Agrégations, jointures, classements et sous-requêtes selon les restrictions du validateur.
-- Paramètres SQL nommés pour les valeurs de filtrage.
-- Validation technique avant chaque exécution.
-- Connexion SQLite en lecture seule.
-- Contrôle des périodes temporelles prises en charge.
-- Interruption périodique des calculs dépassant le délai configuré.
-- Affichage plafonné à 100 lignes.
+- Demander l’année ou l’indicateur manquant.
+- Reconnaître certaines demandes hors périmètre.
+- Comprendre une question de suivi comme « Et en 2011 ? ».
+- Conserver une question après un échec technique.
+- Permettre une nouvelle tentative ou l’abandon de la question.
+- Réinitialiser la conversation.
 
-### Interface
+La mémoire est conservée dans la session Streamlit. Aucune sauvegarde durable des conversations n’est implémentée dans cette version.
 
-- Conversation dans le navigateur avec Streamlit.
-- Résultats présentés dans des tableaux.
-- Affichage des hypothèses et avertissements.
-- SQL et paramètres consultables dans un volet dépliable.
-- Temps de réponse affiché.
-- Boutons pour recommencer une conversation, réessayer ou abandonner une demande.
+### 3.3. Exécution SQL contrôlée
 
-## Architecture actuelle
+Les contrôles comprennent :
 
-Le parcours principal est le suivant :
+- Une seule instruction SQL.
+- Une requête de lecture autorisée.
+- Le contrôle des tables, colonnes et fonctions accessibles.
+- Le refus de `SELECT *`, avec une exception pour `COUNT(*)`.
+- La vérification de la correspondance des paramètres.
+- La préparation de la requête avec SQLite.
+- Une connexion SQLite en lecture seule.
+- L’activation de `PRAGMA query_only`.
+- Un plafond de 100 lignes retournées.
+- Un mécanisme d’interruption des calculs longs, avec un seuil configuré à trois secondes.
 
-1. L’utilisateur saisit une question.
-2. Python charge le schéma et le contexte métier.
-3. Gemini renvoie une proposition structurée :
-   - demande de clarification ;
-   - demande non prise en charge ;
-   - requête SQL proposée et paramètres.
-4. Pydantic vérifie la structure de la proposition.
-5. SQLGlot analyse le SQL.
-6. SQLite prépare le plan avec `EXPLAIN QUERY PLAN`, sans calculer les résultats.
-7. Le contrôle des dates examine les filtres temporels pris en charge.
-8. Une connexion contrôlée exécute la requête.
-9. Python présente les résultats et mémorise l’échange terminé.
+Le plafond d’affichage porte sur les lignes retournées. Il ne limite pas les factures prises en compte dans un agrégat comme le montant total facturé.
 
-### Rôle de Gemini
+### 3.4. Classification et correction des erreurs
 
-Gemini intervient pour :
+Les erreurs possèdent deux informations :
 
-- Comprendre la question et le contexte conversationnel.
-- Identifier les informations manquantes.
-- Générer le SQL et ses paramètres.
-- Expliquer le calcul proposé.
-- Signaler certaines hypothèses ou limites.
+- `code` : catégorie de l’erreur.
+- `repairable` : possibilité d’envisager une correction SQL.
 
-Gemini ne possède pas de connexion directe à SQLite. Les chiffres affichés proviennent de l’exécution SQL, pas d’un calcul réalisé par le modèle.
+Certaines erreurs peuvent déclencher une correction :
 
-Le modèle reçoit le schéma, les définitions métier et l’historique utile. Cet historique peut contenir les résultats précédemment affichés.
+- Colonne inexistante.
+- Table inexistante.
+- Colonne ambiguë.
+- Certaines erreurs de syntaxe.
+- Incohérence entre paramètres attendus et fournis.
 
-### Deux parcours conservés
+La correction respecte le déroulement suivant :
 
-| Parcours | Fonctionnement |
+1. Détection d’une erreur autorisée à la correction.
+2. Envoi de la question, du SQL et de l’erreur à Gemini.
+3. Production d’une seule proposition de correction.
+4. Nouvelle validation complète.
+5. Exécution uniquement si les contrôles réussissent.
+
+Les paramètres d’origine sont réutilisés à l’identique.
+
+Les refus de sécurité ne déclenchent pas de correction. Si la correction échoue, le traitement s’arrête.
+
+La limite est d’une correction automatique par traitement. Le bouton « Réessayer » lance un nouveau traitement de la question.
+
+### 3.5. Contrôle temporel
+
+L’assistant tient compte de la période disponible dans la base :
+
+- Une période entièrement extérieure peut être refusée.
+- Une période partiellement couverte déclenche un avertissement.
+- Une absence de données ne doit pas être présentée automatiquement comme un montant nul.
+
+Le contrôle temporel accepte un périmètre défini de filtres SQL. Certaines expressions temporelles complexes restent hors périmètre.
+
+### 3.6. Tableaux et graphiques
+
+Chaque résultat dispose de deux onglets :
+
+- **Tableau** : données calculées.
+- **Graphique** : représentation adaptée au résultat.
+
+| Résultat | Représentation proposée |
 |---|---|
-| Initial | Gemini sélectionne un indicateur ; Python construit une requête prédéfinie |
-| Exploratoire | Gemini génère le SQL ; Python le valide et pilote son exécution |
+| Une valeur numérique | Carte d’indicateur |
+| Classement de clients ou de catégories | Barres horizontales |
+| Évolution par mois ou année | Courbe chronologique |
+| Plusieurs indicateurs numériques | Choix de l’indicateur à représenter |
 
-L’interface Streamlit utilise le parcours exploratoire.
+L’utilisateur peut modifier les réglages compatibles avec les données.
 
-LangGraph n’est pas nécessaire au lancement de ce parcours. Une orchestration plus élaborée reste une évolution possible.
+Le module de visualisation :
 
-## Technologies
+- Repère les identifiants pour éviter de les traiter comme des mesures.
+- Peut assembler les prénoms et noms des clients.
+- Préserve les valeurs issues du SQL, sans ajouter de nouvelle somme.
+- Ne transforme pas les valeurs manquantes en zéros.
+- Désactive le graphique lorsque le résultat est tronqué.
+- Limite les barres à 30 catégories pour conserver un affichage lisible.
+- Conserve le tableau lorsqu’une représentation graphique n’est pas adaptée.
+
+Changer le graphique ou son tri ne relance ni Gemini ni le calcul SQL.
+
+### 3.7. Transparence et limites actuelles
+
+L’interface affiche :
+
+- Le SQL exécuté.
+- Les paramètres.
+- Les avertissements.
+- Le temps de traitement.
+- Le temps SQLite.
+- Le SQL initial refusé lorsqu’une correction a réussi.
+
+Les montants sont présentés sans symbole monétaire, la devise n’étant pas confirmée dans le contexte métier.
+
+Les principales limites sont :
+
+- Une interprétation incorrecte peut produire un SQL techniquement valide.
+- La disponibilité dépend du modèle Gemini et de son API.
+- Les données Chinook ne couvrent pas les périodes récentes.
+- Les marges, stocks et encaissements ne sont pas disponibles dans les données utilisées.
+- Les conversations et les journaux d’exécution ne sont pas sauvegardés durablement.
+- L’authentification et les permissions par employé ne sont pas implémentées.
+
+L’API HTTP et l’automatisation avec n8n sont prévues pour une évolution ultérieure.
+
+## 4. Architecture
+
+### 4.1. Organisation du traitement
+
+Le projet utilise un workflow agentique contrôlé, orchestré en Python.
+
+Gemini assure deux tâches :
+
+1. Générer une proposition SQL.
+2. Proposer une correction technique lorsqu’elle est autorisée.
+
+Python contrôle les transitions, la validation et l’exécution.
+
+```mermaid
+flowchart TD
+    U["Question et historique"] --> G["Gemini : proposition SQL"]
+    K["Schéma et règles métier"] --> G
+
+    G -->|"Demande prête"| P["Python : contrôles et exécution SQLite"]
+    G -->|"Clarification ou hors périmètre"| A["Réponse dans Streamlit"]
+
+    P -->|"Résultats"| A
+    P -->|"Erreur corrigible : une seule fois"| R["Gemini : correction SQL"]
+
+    R -->|"SQL corrigé à revalider"| P
+    R -->|"Précision nécessaire"| A
+
+    P -->|"Refus ou échec final"| E["Traitement interrompu"]
+    R -->|"Échec technique"| E
+```
+
+Gemini n’accède pas directement à la base. SQLite réalise les calculs après les contrôles Python.
+
+Le modèle reçoit le schéma, les règles métier, la question et l’historique des échanges terminés. Cet historique peut contenir des résultats précédemment affichés.
+
+### 4.2. Principaux fichiers
+
+| Fichier ou dossier | Rôle |
+|---|---|
+| `app.py` | Interface Streamlit et gestion de la conversation |
+| `generate_sql.py` | Génération de propositions SQL avec Gemini |
+| `validate_sql.py` | Validation technique et classification des erreurs |
+| `date_guard.py` | Contrôle des périodes demandées |
+| `execute_generated.py` | Exécution SQLite contrôlée |
+| `repair_sql.py` | Proposition de correction avec Gemini |
+| `execute_with_repair.py` | Exécution avec une correction éventuelle |
+| `charts.py` | Analyse des résultats et visualisations |
+| `knowledge/schema.json` | Description du schéma et période disponible |
+| `knowledge/business_context.json` | Définitions et règles métier |
+| `data/Chinook_Sqlite.sqlite` | Base de démonstration |
+| `evaluation/` | Références et tests de calcul |
+| `export_schema.py` | Export du schéma de la base |
+| `inspect_db.py` | Inspection des tables et relations |
+| `test_llm.py` | Vérification de l’accès au modèle |
+
+Les scripts du parcours initial, notamment `interpret_question.py`, `run_question.py` et les anciennes interfaces de conversation, correspondent à des étapes antérieures du projet.
+
+Les points d’entrée de référence pour cette version sont `app.py` et `execute_with_repair.py`.
+
+## 5. Technologies
 
 | Technologie | Utilisation |
 |---|---|
-| Python | Logique applicative |
-| SQLite | Stockage et calcul |
-| Gemini API | Interprétation et génération SQL |
-| Google Gen AI SDK | Communication avec le modèle |
-| Pydantic | Validation des sorties structurées |
+| Python | Logique applicative et orchestration |
+| Gemini API | Génération et correction du SQL |
+| Google Gen AI SDK | Communication avec Gemini |
+| Pydantic | Validation des données structurées |
+| SQLite et `sqlite3` | Stockage et calcul des résultats |
 | SQLGlot | Analyse de la structure SQL |
 | Streamlit | Interface conversationnelle |
-| pandas | Présentation des résultats en tableaux |
-| python-dotenv | Lecture de la configuration locale |
+| Pandas | Manipulation et affichage des résultats |
+| Altair | Graphiques |
+| python-dotenv | Lecture de la configuration |
+| HTTPX | Gestion de certaines erreurs réseau |
 
-## Données
+Le développement a été réalisé avec Python 3.13.
+
+### Données utilisées
 
 Le projet utilise [Chinook](https://github.com/lerocha/chinook-database), une base exemple représentant un magasin de médias numériques.
 
-La version utilisée contient notamment :
+La version utilisée dans ce projet contient :
 
-| Élément | Nombre |
+| Élément | Valeur |
 |---|---:|
 | Tables | 11 |
 | Clients | 59 |
 | Factures | 412 |
 | Lignes de facture | 2 240 |
-| Titres du catalogue | 3 503 |
+| Titres | 3 503 |
 
-Les dates des factures présentes vont du **1er janvier 2009 au 22 décembre 2013**.
+Les dates des factures vont du **1er janvier 2009 au 22 décembre 2013**.
 
-Ces dates extrêmes ne garantissent pas que les données sont complètes pour tous les jours de l’intervalle.
+Les données proviennent du projet de Luis Rocha. Consulter la [licence Chinook](https://github.com/lerocha/chinook-database/blob/master/LICENSE.md) et conserver les mentions requises lors de leur redistribution.
 
-Les données et scripts Chinook proviennent du projet de Luis Rocha, distribué sous licence MIT. Conserver les mentions de licence applicables lors de leur redistribution.
+## 6. Installation
 
-## Définitions métier
+Les commandes suivantes sont prévues pour Windows PowerShell.
 
-Le fichier `knowledge/business_context.json` décrit les indicateurs et les règles de calcul.
+### 6.1. Prérequis
 
-| Indicateur | Définition |
-|---|---|
-| Montant facturé | Somme des montants des factures |
-| Nombre de factures | Nombre de factures distinctes |
-| Quantité vendue | Somme des quantités facturées |
-| Montant des lignes | Somme des prix unitaires facturés multipliés par les quantités |
-| Panier moyen | Montant moyen par facture |
+- Python installé.
+- Git installé.
+- Une connexion Internet.
+- Une clé Gemini API.
+- Un modèle Gemini accessible avec le compte utilisé.
 
-Règles principales :
+SQLite est accessible depuis Python avec le module standard `sqlite3`. Aucun serveur de base de données supplémentaire n’est nécessaire pour cette version.
 
-- Utiliser `Invoice.InvoiceDate` pour dater les ventes.
-- Utiliser `Invoice.BillingCountry` pour le pays de facturation.
-- Utiliser `InvoiceLine.UnitPrice` pour le prix historique de vente.
-- Éviter de compter plusieurs fois une facture après une jointure avec ses lignes.
-- Calculer les ventes par titre ou genre à partir des lignes de facture.
-- Privilégier les centièmes entiers pour les sommes monétaires.
-
-La devise n’étant pas confirmée, aucun symbole monétaire n’est imposé.
-
-Les règles données au modèle restent des instructions : leur respect doit être évalué.
-
-## Structure du projet
-
-```text
-Agent SQL/
-├── data/
-│   └── Chinook_Sqlite.sqlite
-├── knowledge/
-│   ├── business_context.json
-│   └── schema.json
-├── evaluation/
-│   ├── build_reference.py
-│   ├── reference_cases.json
-│   └── test_queries.py
-├── app.py
-├── generate_sql.py
-├── validate_sql.py
-├── date_guard.py
-├── execute_generated.py
-├── chat_exploratory.py
-├── chat_reliable.py
-├── chat_sql.py
-├── interpret_question.py
-├── run_question.py
-├── export_schema.py
-├── inspect_db.py
-├── test_llm.py
-├── .gitignore
-└── README.md
-```
-
-### Principaux fichiers
-
-| Fichier | Responsabilité |
-|---|---|
-| `app.py` | Interface Streamlit |
-| `generate_sql.py` | Génération SQL et clarification avec historique |
-| `validate_sql.py` | Analyse SQL, autorisations et préparation SQLite |
-| `date_guard.py` | Contrôle des périodes temporelles prises en charge |
-| `execute_generated.py` | Exécution contrôlée et plafonnement des résultats |
-| `chat_exploratory.py` | Conversation exploratoire dans le terminal |
-| `export_schema.py` | Export de la structure de Chinook |
-| `evaluation/` | Références et tests du constructeur initial |
-
-Les fichiers du parcours initial sont conservés pour réutiliser ses fonctions et comparer les approches.
-
-## Installation sous Windows
-
-### 1. Cloner le dépôt
+### 6.2. Récupérer le projet
 
 ```powershell
 git clone https://github.com/AYOUB10mnsr/Agent_SQL.git
 cd Agent_SQL
 ```
 
-### 2. Créer un environnement Python
-
-Le projet a été utilisé avec Python 3.13.
+### 6.3. Créer l’environnement Python
 
 ```powershell
 python -m venv .venv
 ```
 
-### 3. Installer les dépendances
+Installer les dépendances :
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install google-genai python-dotenv pydantic sqlglot streamlit pandas
+.\.venv\Scripts\python.exe -m pip install google-genai python-dotenv pydantic sqlglot streamlit pandas altair httpx
 ```
 
-### 4. Vérifier la base
+Les commandes utilisent directement Python depuis `.venv`. L’activation de l’environnement n’est donc pas obligatoire.
 
-Le fichier doit être présent ici :
+Cette commande installe des versions non figées des bibliothèques. Une reproduction stricte nécessite de consigner les versions d’un environnement validé.
+
+### 6.4. Préparer la base
+
+Le fichier SQLite doit être présent ici :
 
 ```text
 data/Chinook_Sqlite.sqlite
 ```
 
-Si nécessaire, télécharger `Chinook_Sqlite.sqlite` depuis les [versions officielles de Chinook](https://github.com/lerocha/chinook-database/releases).
+Si les données sont fournies dans une archive ZIP, décompresser l’archive avant de lancer l’application.
 
-Utiliser la même version des données pour reproduire les tests de référence.
+Les données originales sont disponibles dans les [versions officielles de Chinook](https://github.com/lerocha/chinook-database/releases).
 
-### 5. Configurer Gemini
+Utiliser une version compatible avec les statistiques et la période décrites précédemment. Les références de test dépendent de la version des données.
+
+### 6.5. Configurer Gemini
 
 Créer un fichier `.env` à la racine :
 
 ```dotenv
 GEMINI_API_KEY=VOTRE_CLE_API
-GEMINI_MODEL=gemini-3.1-flash-lite
+GEMINI_MODEL=NOM_DU_MODELE_ACCESSIBLE_AVEC_VOTRE_COMPTE
 ```
-
-Ce modèle a été utilisé lors des essais du projet. Son accès, ses quotas et sa disponibilité dépendent du compte et du fournisseur.
 
 Créer une clé depuis [Google AI Studio](https://aistudio.google.com/apikey).
 
-Ne pas publier `.env` ni `.venv/`. Vérifier leur exclusion dans `.gitignore`.
+Remplacer les valeurs d’exemple par la configuration réelle.
 
-### 6. Exporter le schéma si nécessaire
+Le fichier `.env` doit rester exclu de Git.
+
+### 6.6. Vérifier les données et le modèle
+
+Inspecter la base :
+
+```powershell
+.\.venv\Scripts\python.exe .\inspect_db.py
+```
+
+Exporter ou actualiser le schéma :
 
 ```powershell
 .\.venv\Scripts\python.exe .\export_schema.py
 ```
 
-Cette commande génère `knowledge/schema.json`.
-
-Le fichier de contexte métier doit également être présent :
-
-```text
-knowledge/business_context.json
-```
-
-### 7. Tester la connexion au modèle
+Tester l’accès au modèle :
 
 ```powershell
 .\.venv\Scripts\python.exe .\test_llm.py
 ```
 
-## Utilisation avec Streamlit
+## 7. Exécution du projet
 
-Lancer l’application :
-
-```powershell
-.\.venv\Scripts\python.exe -m streamlit run .\app.py --server.address 127.0.0.1
-```
-
-Ouvrir l’adresse indiquée dans le terminal, généralement :
-
-```text
-http://localhost:8501
-```
-
-Le terminal doit rester ouvert. Pour arrêter le serveur, utiliser `Ctrl + C`.
-
-L’interface permet de :
-
-- Poser une question et répondre aux clarifications.
-- Consulter les tableaux de résultats.
-- Examiner le SQL et ses paramètres.
-- Commencer une nouvelle conversation.
-- Réessayer ou abandonner une question en échec.
-
-La mémoire est liée à la session du navigateur. Elle n’est pas sauvegardée durablement et peut être perdue lors d’un rechargement.
-
-## Utilisation dans le terminal
-
-### Conversation exploratoire
+### 7.1. Lancer l’interface
 
 ```powershell
-.\.venv\Scripts\python.exe .\chat_exploratory.py
+.\.venv\Scripts\python.exe -m streamlit run .\app.py
 ```
 
-Exemple :
+Ouvrir l’adresse locale affichée dans le terminal.
+
+Le terminal reste occupé pendant le fonctionnement du serveur. Utiliser un deuxième terminal pour les autres commandes.
+
+### 7.2. Utiliser la conversation
+
+Exemple de question :
 
 ```text
-Toi : Quels sont les cinq clients ayant le montant total facturé
-le plus élevé en 2010 ?
-
-Assistant : [tableau des cinq clients]
-
-Toi : Et en 2011 ?
-
-Assistant : [classement pour 2011, limité à cinq clients]
-
-Toi : Et les dix premiers ?
-
-Assistant : [classement pour 2011, limité à dix clients]
+Quels sont les cinq clients ayant le montant total facturé le plus élevé en 2010 ?
 ```
 
-Saisir chaque question sur une seule ligne.
+Puis poser une question de suivi :
 
-| Commande | Action |
+```text
+Et en 2011 ?
+```
+
+L’assistant doit reprendre le classement demandé et modifier la période.
+
+Après une réponse :
+
+- Consulter les résultats dans l’onglet **Tableau**.
+- Ouvrir l’onglet **Graphique** pour la visualisation.
+- Déplier **Voir le calcul et la requête SQL** pour examiner le SQL et les paramètres.
+
+### 7.3. Commandes de l’interface
+
+| Action | Fonction |
 |---|---|
-| `/retry` | Relancer la question en attente |
-| `/cancel` | Abandonner la question en attente |
-| `/reset` | Effacer le contexte |
-| `/quit` | Quitter |
+| Nouvelle conversation | Effacer les échanges et le contexte de session |
+| Réessayer | Relancer le traitement de la question conservée après un échec |
+| Abandonner la question | Libérer la saisie sans poursuivre cette demande |
 
-### Génération sans exécution
+Une clarification permet de répondre directement à l’assistant pour compléter la demande.
+
+### 7.4. Utiliser le parcours terminal
+
+Pour traiter une question avec une correction SQL éventuelle :
+
+```powershell
+.\.venv\Scripts\python.exe .\execute_with_repair.py
+```
+
+Pour afficher uniquement une proposition SQL :
 
 ```powershell
 .\.venv\Scripts\python.exe .\generate_sql.py
 ```
 
-### Génération et validation, sans calcul des résultats
-
-```powershell
-.\.venv\Scripts\python.exe .\validate_sql.py
-```
-
-### Génération, validation et exécution contrôlée
+Pour utiliser la génération, la validation et l’exécution contrôlée sans la couche de correction :
 
 ```powershell
 .\.venv\Scripts\python.exe .\execute_generated.py
 ```
 
-## Contrôles techniques
+### 7.5. Vérifier les calculs et les contrôles
 
-### Validation SQL
-
-Le validateur applique notamment :
-
-- Une seule instruction.
-- Une requête `SELECT`, éventuellement avec un `WITH` non récursif.
-- Blocage des opérations de modification.
-- Refus de `SELECT *`, avec autorisation de `COUNT(*)`.
-- Vérification des paramètres fournis.
-- Liste autorisée de fonctions.
-- Accès limité aux tables et colonnes du schéma de démonstration.
-- Blocage des tables système.
-- Vérification par préparation SQLite.
-
-Lorsqu’un `LIMIT` global est présent, cette version exige un entier littéral compris entre 1 et 100.
-
-### Exécution
-
-L’exécuteur :
-
-- Revalide la requête avant chaque exécution.
-- Utilise une connexion en lecture seule.
-- Applique un mécanisme d’autorisation SQLite.
-- Vérifie périodiquement un délai configuré à trois secondes.
-- Retourne au maximum 100 lignes.
-- Signale une troncature lorsqu’elle est détectée.
-
-Le délai concerne le traitement SQLite après les contrôles préalables. Il ne constitue pas une garantie de durée totale exacte.
-
-Un `LIMIT` ne garantit pas un faible coût de calcul.
-
-### Contrôle des dates
-
-La première version reconnaît les bornes directes :
-
-```sql
-InvoiceDate >= :date_start
-AND InvoiceDate < :date_end
-```
-
-Elle peut :
-
-- Bloquer une période entièrement extérieure aux dates présentes.
-- Signaler une période partiellement extérieure.
-- Refuser des filtres temporels non pris en charge.
-
-Les filtres temporels complexes, certaines sous-requêtes et CTE utilisant `InvoiceDate` ne sont pas encore pris en charge.
-
-Ce contrôle examine le SQL. Il ne prouve pas que la période générée correspond correctement à la question de l’utilisateur.
-
-## Gestion des erreurs
-
-Les appels de génération disposent de deux tentatives au maximum pour certaines erreurs serveur : 500, 502, 503 et 504.
-
-Une attente de trois secondes sépare ces tentatives.
-
-Si le traitement échoue :
-
-- La question reste en attente pendant la session.
-- L’utilisateur peut la relancer ou l’abandonner.
-- Aucun échange terminé n’est ajouté à l’historique du modèle.
-
-La correction automatique d’une requête SQL invalide n’est pas encore implémentée.
-
-## Évaluation réalisée
-
-### Tests du constructeur initial
+Exécuter les tests de calcul du parcours initial :
 
 ```powershell
 .\.venv\Scripts\python.exe .\evaluation\test_queries.py
 ```
 
-Quatre cas ont réussi :
-
-1. Nombre total de factures.
-2. Montant total facturé.
-3. Quantité totale vendue.
-4. Montants facturés par mois.
+Résultat obtenu sur la base utilisée :
 
 ```text
 Bilan : 4/4 tests réussis.
 ```
 
-Ces tests utilisent des interprétations fixées et n’appellent pas Gemini. Ils ne mesurent pas la qualité de la génération SQL exploratoire.
+Ces quatre cas couvrent :
 
-### Tests du validateur
+1. Le nombre total de factures.
+2. Le montant total facturé.
+3. La quantité totale vendue.
+4. Les montants facturés par mois.
+
+Exécuter les contrôles du validateur :
 
 ```powershell
 .\.venv\Scripts\python.exe .\validate_sql.py --self-test
 ```
 
-Les onze cas ont réussi, notamment pour :
-
-- Les requêtes autorisées.
-- Les CTE de lecture.
-- Le blocage des suppressions et instructions multiples.
-- Les colonnes inexistantes.
-- Les paramètres manquants.
-- Les fonctions interdites.
-- Les tables système.
-- Les limites excessives.
+Résultat obtenu :
 
 ```text
 Bilan : 11/11 tests réussis.
 ```
 
-### Vérifications manuelles
+Ces tests n’appellent pas Gemini. Ils ne mesurent pas la qualité de compréhension des questions.
 
-Des résultats ont été comparés à des requêtes de référence dans DB Browser for SQLite :
+Une évaluation du parcours complet nécessite également des questions de référence, des réponses attendues et des scénarios conversationnels.
 
-- 412 factures sur toute la période.
-- 37,62 unités monétaires et 7 factures pour avril 2010.
-- 37,62 unités monétaires et 7 factures pour mai 2010.
-- Classement des cinq premiers clients par montant facturé en 2010.
+### 7.6. Quelques résultats de vérification
 
-Les questions de suivi ont également été essayées : changement d’année et passage de cinq à dix clients.
+| Demande | Résultat attendu sur la base utilisée |
+|---|---:|
+| Nombre total de factures | 412 |
+| Montant total facturé sur toute la période | 2 328,60 |
+| Montant total facturé en 2010 | 481,45 |
+| Montant total facturé en avril 2010 | 37,62 |
 
-Ces vérifications couvrent des scénarios précis, pas toutes les questions possibles.
+Les montants sont exprimés en unités monétaires, sans devise supposée.
 
-## Limites connues
-
-- Gemini peut produire une requête techniquement valide mais incorrecte sur le plan métier.
-- Le respect des consignes de calcul n’est pas garanti.
-- La mémoire et la demande en attente ne sont pas persistantes.
-- Les réponses dépendent de la disponibilité et des quotas du fournisseur.
-- Les restrictions du validateur et du contrôle temporel limitent certaines analyses.
-- Les requêtes `UNION` à la racine ne sont pas prises en charge.
-- Les comparaisons de périodes peuvent être limitées par le contrôle temporel.
-- Une absence de résultat ne signifie pas automatiquement zéro vente.
-- Les coûts, stocks et paiements nécessaires à certaines analyses sont absents.
-- L’application ne permet pas d’établir une cause commerciale à partir d’une simple corrélation.
-- L’authentification et les droits distincts par employé ne sont pas implémentés.
-- Tous les utilisateurs du prototype partagent le périmètre de démonstration autorisé.
-- Les dépendances ne sont pas encore figées dans un fichier de versions.
-- Aucun taux global d’exactitude du parcours exploratoire n’a encore été mesuré.
-
-## Évolutions prévues
-
-- Classification des erreurs techniques et des refus de sécurité.
-- Une correction automatique limitée pour les erreurs SQL corrigeables.
-- Nouvelle validation obligatoire après toute correction.
-- Extension du contrôle temporel.
-- Évaluation du parcours exploratoire sur un jeu de questions de référence.
-- Graphiques adaptés aux résultats.
-- Journalisation des exécutions et des temps de réponse.
-- Gestion des utilisateurs et des permissions.
-- Sauvegarde durable des conversations si nécessaire.
-- Documentation des dépendances pour reproduire l’environnement.
-- Orchestration avec LangGraph si la complexité des décisions le justifie.
+Le fait d’obtenir ces résultats valide ces cas précis ; cela ne démontre pas l’exactitude de toutes les questions possibles.
